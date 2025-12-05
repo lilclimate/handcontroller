@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>手部追踪3D粒子球</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #000; overflow: hidden; font-family: Arial, sans-serif; }
+        #container { width: 100vw; height: 100vh; position: relative; }
+        #video-container {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 180px;
+            height: 135px;
+            border: 2px solid rgba(255, 255, 255, 0.3);
+            border-radius: 8px;
+            overflow: hidden;
+            z-index: 100;
+        }
+        #video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #fff;
+            font-size: 13px;
+            z-index: 100;
+            background: rgba(0, 0, 0, 0.6);
+            padding: 12px 15px;
+            border-radius: 8px;
+            backdrop-filter: blur(10px);
+        }
+        #info h3 { margin-bottom: 8px; color: #4fc3f7; font-size: 15px; }
+        #status { color: #ffeb3b; margin-top: 5px; }
+        .loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #fff;
+            font-size: 18px;
+            z-index: 200;
+        }
+    </style>
+</head>
+<body>
+    <div id="container">
+        <div class="loading" id="loading">正在加载摄像头和手部追踪模型...</div>
+        <div id="info">
+            <h3>🖐️ 手部追踪粒子球</h3>
+            <p>• 左手 → 蓝色球</p>
+            <p>• 右手 → 红色球</p>
+            <p id="status">状态: 初始化中...</p>
+        </div>
+        <div id="video-container">
+            <video id="video" autoplay playsinline></video>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/three@0.157.0/build/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        // 全局变量
+        let scene, camera, renderer;
+        let leftBall, rightBall;
+        let leftParticles, rightParticles;
+        let targetLeftPos = { x: -3, y: 0 };
+        let targetRightPos = { x: 3, y: 0 };
+        let currentLeftPos = { x: -3, y: 0 };
+        let currentRightPos = { x: 3, y: 0 };
+        let handsDetected = { left: false, right: false };
+        let clock = new THREE.Clock();
+
+        // 创建粒子球
+        function createParticleSphere(color, glowColor, particleCount = 8000) {
+            const group = new THREE.Group();
+            
+            // 主粒子球
+            const geometry = new THREE.BufferGeometry();
+            const positions = new Float32Array(particleCount * 3);
+            const colors = new Float32Array(particleCount * 3);
+            const sizes = new Float32Array(particleCount);
+            const randoms = new Float32Array(particleCount);
+            
+            const baseColor = new THREE.Color(color);
+            const brightColor = new THREE.Color(glowColor);
+            const radius = 1.5;
+            
+            for (let i = 0; i < particleCount; i++) {
+                // 使用斐波那契球面分布 + 随机扰动
+                const phi = Math.acos(1 - 2 * (i + 0.5) / particleCount);
+                const theta = Math.PI * (1 + Math.sqrt(5)) * i;
+                
+                // 添加随机扰动让粒子分布更自然
+                const r = radius * (0.85 + Math.random() * 0.3);
+                const noise = (Math.random() - 0.5) * 0.15;
+                
+                positions[i * 3] = r * Math.sin(phi + noise) * Math.cos(theta);
+                positions[i * 3 + 1] = r * Math.sin(phi + noise) * Math.sin(theta);
+                positions[i * 3 + 2] = r * Math.cos(phi + noise);
+                
+                // 颜色渐变：边缘更亮
+                const distFromCenter = Math.sqrt(
+                    positions[i * 3] ** 2 + 
+                    positions[i * 3 + 1] ** 2 + 
+                    positions[i * 3 + 2] ** 2
+                ) / radius;
+                
+                const mixFactor = Math.pow(distFromCenter, 2) * 0.8;
+                const particleColor = baseColor.clone().lerp(brightColor, mixFactor);
+                
+                colors[i * 3] = particleColor.r;
+                colors[i * 3 + 1] = particleColor.g;
+                colors[i * 3 + 2] = particleColor.b;
+                
+                // 边缘粒子更大更亮
+                sizes[i] = (0.02 + distFromCenter * 0.04) * (0.5 + Math.random() * 0.5);
+                randoms[i] = Math.random() * Math.PI * 2;
+            }
+            
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+            geometry.setAttribute('random', new THREE.BufferAttribute(randoms, 1));
+            
+            // 自定义着色器材质
+            const material = new THREE.ShaderMaterial({
+                uniforms: {
+                    time: { value: 0 },
+                    pixelRatio: { value: window.devicePixelRatio }
+                },
+                vertexShader: `
+                    attribute float size;
+                    attribute float random;
+                    varying vec3 vColor;
+                    uniform float time;
+                    uniform float pixelRatio;
+                    
+                    void main() {
+                        vColor = color;
+                        
+                        // 粒子呼吸动画
+                        float pulse = sin(time * 2.0 + random) * 0.1 + 1.0;
+                        vec3 pos = position * pulse;
+                        
+                        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                        
+                        // 根据距离调整大小
+                        float sizeScale = size * 300.0 * pixelRatio;
+                        gl_PointSize = sizeScale * (1.0 / -mvPosition.z);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vColor;
+                    
+                    void main() {
+                        // 圆形粒子 + 发光效果
+                        float dist = length(gl_PointCoord - vec2(0.5));
+                        if (dist > 0.5) discard;
+                        
+                        float alpha = 1.0 - smoothstep(0.0, 0.5, dist);
+                        float glow = exp(-dist * 4.0);
+                        
+                        vec3 finalColor = vColor * (1.0 + glow * 0.5);
+                        gl_FragColor = vec4(finalColor, alpha * 0.9);
+                    }
+                `,
+                transparent: true,
+                vertexColors: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            
+            const particles = new THREE.Points(geometry, material);
+            group.add(particles);
+            
+            // 添加内部发光核心
+            const coreGeometry = new THREE.SphereGeometry(0.3, 32, 32);
+            const coreMaterial = new THREE.MeshBasicMaterial({
+                color: glowColor,
+                transparent: true,
+                opacity: 0.3
+            });
+            const core = new THREE.Mesh(coreGeometry, coreMaterial);
+            group.add(core);
+            
+            return { group, particles, material };
+        }
+
+        function initThreeJS() {
+            const container = document.getElementById('container');
+            
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x000000);
+            
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.z = 10;
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.insertBefore(renderer.domElement, container.firstChild);
+            
+            // 创建蓝色粒子球（左手）
+            const leftResult = createParticleSphere(0x1565c0, 0x64b5f6);
+            leftBall = leftResult.group;
+            leftParticles = leftResult;
+            leftBall.position.set(-3, 0, 0);
+            scene.add(leftBall);
+            
+            // 创建红色粒子球（右手）
+            const rightResult = createParticleSphere(0xc62828, 0xff8a80);
+            rightBall = rightResult.group;
+            rightParticles = rightResult;
+            rightBall.position.set(3, 0, 0);
+            scene.add(rightBall);
+            
+            // 添加星空背景
+            addStars();
+            
+            window.addEventListener('resize', onWindowResize);
+        }
+        
+        function addStars() {
+            const starsGeometry = new THREE.BufferGeometry();
+            const starsVertices = [];
+            for (let i = 0; i < 3000; i++) {
+                starsVertices.push(
+                    (Math.random() - 0.5) * 150,
+                    (Math.random() - 0.5) * 150,
+                    (Math.random() - 0.5) * 150 - 30
+                );
+            }
+            starsGeometry.setAttribute('position', new THREE.Float32BufferAttribute(starsVertices, 3));
+            const starsMaterial = new THREE.PointsMaterial({
+                color: 0xffffff,
+                size: 0.08,
+                transparent: true,
+                opacity: 0.6
+            });
+            scene.add(new THREE.Points(starsGeometry, starsMaterial));
+        }
+        
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            
+            leftParticles.material.uniforms.pixelRatio.value = Math.min(window.devicePixelRatio, 2);
+            rightParticles.material.uniforms.pixelRatio.value = Math.min(window.devicePixelRatio, 2);
+        }
+        
+        async function initHandTracking() {
+            const video = document.getElementById('video');
+            const statusEl = document.getElementById('status');
+            const loadingEl = document.getElementById('loading');
+            
+            const hands = new Hands({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+            });
+            
+            hands.setOptions({
+                maxNumHands: 2,
+                modelComplexity: 0,  // 降低复杂度提高速度
+                minDetectionConfidence: 0.5,  // 降低阈值提高灵敏度
+                minTrackingConfidence: 0.3    // 降低追踪阈值
+            });
+            
+            hands.onResults((results) => {
+                handsDetected = { left: false, right: false };
+                
+                if (results.multiHandLandmarks && results.multiHandedness) {
+                    for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+                        const landmarks = results.multiHandLandmarks[i];
+                        const handedness = results.multiHandedness[i];
+                        
+                        // 使用手掌中心
+                        const palmX = landmarks[9].x;
+                        const palmY = landmarks[9].y;
+                        
+                        // 扩大映射范围
+                        const x = (1 - palmX) * 14 - 7;
+                        const y = (0.5 - palmY) * 10;
+                        
+                        if (handedness.label === 'Left') {
+                            targetRightPos = { x, y };
+                            handsDetected.right = true;
+                        } else {
+                            targetLeftPos = { x, y };
+                            handsDetected.left = true;
+                        }
+                    }
+                }
+                
+                let statusText = '状态: ';
+                if (handsDetected.left && handsDetected.right) {
+                    statusText += '✅ 检测到双手';
+                } else if (handsDetected.left) {
+                    statusText += '🔵 左手控制中';
+                } else if (handsDetected.right) {
+                    statusText += '🔴 右手控制中';
+                } else {
+                    statusText += '👋 请将手放入摄像头';
+                }
+                statusEl.textContent = statusText;
+            });
+            
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: 640, height: 480, frameRate: { ideal: 30 } }
+                });
+                video.srcObject = stream;
+                
+                await new Promise((resolve) => {
+                    video.onloadedmetadata = () => { video.play(); resolve(); };
+                });
+                
+                const cam = new Camera(video, {
+                    onFrame: async () => { await hands.send({ image: video }); },
+                    width: 640,
+                    height: 480
+                });
+                
+                await cam.start();
+                loadingEl.style.display = 'none';
+                statusEl.textContent = '状态: ✅ 准备就绪';
+                
+            } catch (error) {
+                console.error('摄像头访问失败:', error);
+                loadingEl.textContent = '❌ 无法访问摄像头';
+                statusEl.textContent = '状态: ❌ 摄像头失败';
+            }
+        }
+        
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const time = clock.getElapsedTime();
+            
+            // 提高追踪灵敏度：增大 smoothFactor
+            const smoothFactor = 0.25;
+            
+            currentLeftPos.x += (targetLeftPos.x - currentLeftPos.x) * smoothFactor;
+            currentLeftPos.y += (targetLeftPos.y - currentLeftPos.y) * smoothFactor;
+            currentRightPos.x += (targetRightPos.x - currentRightPos.x) * smoothFactor;
+            currentRightPos.y += (targetRightPos.y - currentRightPos.y) * smoothFactor;
+            
+            leftBall.position.x = currentLeftPos.x;
+            leftBall.position.y = currentLeftPos.y;
+            rightBall.position.x = currentRightPos.x;
+            rightBall.position.y = currentRightPos.y;
+            
+            // 自转动画
+            leftBall.rotation.y += 0.008;
+            leftBall.rotation.x += 0.003;
+            leftBall.rotation.z += 0.002;
+            
+            rightBall.rotation.y -= 0.008;
+            rightBall.rotation.x -= 0.003;
+            rightBall.rotation.z -= 0.002;
+            
+            // 更新粒子着色器时间
+            leftParticles.material.uniforms.time.value = time;
+            rightParticles.material.uniforms.time.value = time;
+            
+            renderer.render(scene, camera);
+        }
+        
+        async function init() {
+            initThreeJS();
+            animate();
+            await initHandTracking();
+        }
+        
+        init();
+    </script>
+</body>
+</html>
